@@ -19,9 +19,8 @@ jobs:
         run: |
           set -e
           apt-get update -qq
-          apt-get install -y -qq cmake git wget unzip libeigen3-dev zlib1g-dev
+          apt-get install -y -qq cmake git wget unzip python3 libeigen3-dev zlib1g-dev
           emcc --version | head -1
-          cmake --version | head -1
 
       - name: 取 KataGo v1.18.2 源码
         run: |
@@ -30,45 +29,89 @@ jobs:
             https://github.com/lightvector/KataGo.git /KataGo
           cp -r /usr/include/eigen3/Eigen /KataGo/cpp/
           cp -r /usr/include/eigen3/unsupported /KataGo/cpp/ 2>/dev/null || true
-          # emcc 目标是 wasm32：x86 的 -mfpmath=sse 会报 unknown FP unit 'sse'
           sed -i 's/ -mfpmath=sse//g' /KataGo/cpp/CMakeLists.txt
-          # emscripten 不需要 libatomic，去掉以免链接找 -latomic
           sed -i 's/target_link_libraries(katago "atomic")/# emcc: no libatomic/' /KataGo/cpp/CMakeLists.txt
-          echo "剩余 sse 标志:"; grep -n 'mfpmath' /KataGo/cpp/CMakeLists.txt || true
 
-      - name: 编译 WASM + JS 胶水
+      # ===== 换编译方式：去掉 -pthread，产出非 shared-memory 胶水 =====
+      # 同时在源码层打最小单线程补丁：把 AsyncBot 的异步搜索改成主线程同步跑。
+      # 已知风险：KataGo 的 NNEval 服务线程也依赖 std::thread，去掉后
+      # 引擎初始化可能 abort。所以下面第 4 步做云端真实验收，不过就不打包。
+      - name: 单线程补丁
+        run: |
+          set -e
+          python3 - <<'PY'
+          import pathlib,re
+          p = pathlib.Path('/KataGo/cpp/core/multithread.h')
+          s = p.read_text()
+          s = s.replace('#define MULTITHREADING', '// #define MULTITHREADING  // 单线程 WASM')
+          # 空壳 std::thread 需要能接受 (func,args...) 但不启动线程
+          s = s.replace('''class thread
+          { public:
+            inline thread() {};
+            inline void join() {};
+          };''','''class thread
+          { public:
+            inline thread() {};
+            template<class F, class... A> inline thread(F f, A... a) { (void)f; }
+            inline void join() {};
+            inline void detach() {};
+            static unsigned int hardware_concurrency() { return 1; }
+          };''')
+          p.write_text(s)
+
+          # AsyncBot::genMoveAsync 改为同步执行搜索并回调，不依赖搜索线程
+          p = pathlib.Path('/KataGo/cpp/search/asyncbot.cpp')
+          s = p.read_text()
+          pat = r'void AsyncBot::genMoveAsync\(Player movePla, int searchId, const TimeControls& tc, double sf, const std::function<void\(Loc,int,Search\*\)>& onMove, const std::function<void\(\)>& onSearchBegun\) \{.*?\n\}'
+          repl = '''void AsyncBot::genMoveAsync(Player movePla, int searchId, const TimeControls& tc, double sf, const std::function<void(Loc,int,Search*)>& onMove, const std::function<void()>& onSearchBegun) {
+            (void)searchId; (void)sf;
+            if(onSearchBegun) onSearchBegun();
+            Loc loc = search->runWholeSearchAndGetMove(movePla);
+            if(onMove) onMove(loc, queuedSearchId, search);
+            isRunning = false;
+            userWaitingForStop.notify_all();
+          }'''
+          s2,n = re.subn(pat, repl, s, count=1, flags=re.S)
+          print('genMoveAsync patch:', n)
+          p.write_text(s2)
+          PY
+          echo "=== 补丁校验 ==="
+          grep -n "MULTITHREADING\|template<class F" /KataGo/cpp/core/multithread.h | head
+          grep -n "runWholeSearchAndGetMove(movePla)" /KataGo/cpp/search/asyncbot.cpp | head
+
+      - name: 编译 WASM + JS 胶水（无 pthread / 非 shared memory）
         run: |
           set -e
           echo 'int main(){return 0;}' > /tmp/probe.c
           emcc -s USE_ZLIB=1 /tmp/probe.c -o /tmp/probe.js > /tmp/zlibport.log 2>&1 || true
-          ls /emsdk/upstream/emscripten/cache/sysroot/include/zlib.h 2>/dev/null || true
           mkdir -p /KataGo/em_build && cd /KataGo/em_build
           emcmake cmake ../cpp \
             -DUSE_BACKEND=EIGEN -DBUILD_MCTS=1 -DNO_GIT_REVISION=1 -DUSE_AVX2=0 \
             -DEIGEN3_INCLUDE_DIRS=/KataGo/cpp \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXECUTABLE_SUFFIX=".js" \
-            -DCMAKE_CXX_FLAGS="-O2 -pthread -DBYTE_ORDER=1234 -DLITTLE_ENDIAN=1234 -DBIG_ENDIAN=4321 -I/KataGo/cpp" \
-            -DCMAKE_EXE_LINKER_FLAGS="-pthread -s PTHREAD_POOL_SIZE=2 -s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain" \
+            -DCMAKE_CXX_FLAGS="-O2 -DBYTE_ORDER=1234 -DLITTLE_ENDIAN=1234 -DBIG_ENDIAN=4321 -I/KataGo/cpp" \
+            -DCMAKE_EXE_LINKER_FLAGS="-s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain -s SINGLE_FILE=1" \
             2>&1 | tee /KataGo/configure.log
           emmake make -j4 katago 2>&1 | tee /KataGo/make.log
           echo "=== 产物 ==="
           ls -lh
-          test -f katago.js   || { echo "✗ 没有 katago.js";   exit 1; }
-          test -f katago.wasm || { echo "✗ 没有 katago.wasm"; exit 1; }
+          test -f katago.js || { echo "✗ 没有 katago.js"; exit 1; }
+          echo "=== 胶水里是否仍引用 SharedArrayBuffer ==="
+          grep -c "SharedArrayBuffer" katago.js || true
 
-      - name: 打包同目录文件
+      # ===== 云端真实验收：node 跑 GTP，必须答 version 且答出 genmove 坐标 =====
+      - name: 验收 GTP 是否真能下棋
+        id: verify
         run: |
           set -e
           OUT=/bundle && mkdir -p $OUT
           cd /KataGo/em_build
-          cp katago.js katago.wasm $OUT/
-          [ -f katago.worker.js ] && cp katago.worker.js $OUT/ || true
-          [ -f katago.data ] && cp katago.data $OUT/ || true
+          cp katago.js $OUT/
           wget -q -O $OUT/model.bin.gz \
             https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz
           cat > $OUT/gtp.cfg <<EOF
-          numSearchThreads = 2
+          numSearchThreads = 1
           numNNServerThreadsPerModel = 1
           nnMaxBatchSize = 1
           nnCacheSizePowerOfTwo = 18
@@ -76,24 +119,48 @@ jobs:
           ponderingEnabled = false
           resignThreshold = -999
           EOF
-          echo "构建时间: $(date -u)" > $OUT/MANIFEST.txt
-          echo "emsdk: 3.1.64 / KataGo: v1.18.2 / EIGEN" >> $OUT/MANIFEST.txt
-          ls -lh $OUT >> $OUT/MANIFEST.txt
-          cd $OUT && zip -r /katago-wasm-bundle.zip .
-          ls -lh /katago-wasm-bundle.zip
+          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / 无 pthread / SINGLE_FILE" > /KataGo/VERIFY.txt
+          echo "胶水 SharedArrayBuffer 出现次数: $(grep -c 'SharedArrayBuffer' katago.js || true)" >> /KataGo/VERIFY.txt
+          echo '--- protocol_version ---' >> /KataGo/VERIFY.txt
+          printf 'protocol_version\nquit\n' | timeout 120 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg >> /KataGo/VERIFY.txt 2>&1 || echo "(protocol_version 退出码 $?)" >> /KataGo/VERIFY.txt
+          echo '--- genmove B ---' >> /KataGo/VERIFY.txt
+          printf 'boardsize 19\nclear_board\ngenmove B\nquit\n' | timeout 280 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg >> /KataGo/VERIFY.txt 2>&1 || echo "(genmove 退出码 $?)" >> /KataGo/VERIFY.txt
+          echo "=== VERIFY.txt ==="; cat /KataGo/VERIFY.txt
+          cp /KataGo/VERIFY.txt $OUT/VERIFY.txt
+          # 判定：必须出现 "= 2" 协议应答，且 genmove 给出坐标
+          if grep -q '= 2' /KataGo/VERIFY.txt && grep -qE '^= [A-T][0-9]+' /KataGo/VERIFY.txt; then
+            echo "PASS=1" >> $GITHUB_OUTPUT
+            echo "✓ 验收通过：引擎在无线程 WASM 下真能落子"
+          else
+            echo "PASS=0" >> $GITHUB_OUTPUT
+            echo "✗ 验收未通过（大概率 NNEval 服务线程缺失导致初始化终止），不打包假产物"
+          fi
 
-      - name: 上传产物
+      - name: 打包同目录文件（仅验收通过）
+        if: steps.verify.outputs.PASS == '1'
+        run: |
+          set -e
+          cd /bundle
+          echo "构建时间: $(date -u)" > MANIFEST.txt
+          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / 无 pthread / SINGLE_FILE" >> MANIFEST.txt
+          ls -lh >> MANIFEST.txt
+          zip -r /katago-wasm-bundle.zip .
+
+      - name: 上传产物（仅验收通过）
+        if: steps.verify.outputs.PASS == '1'
         uses: actions/upload-artifact@v4
         with:
           name: katago-wasm-bundle
           path: /katago-wasm-bundle.zip
           if-no-files-found: error
 
-      - name: 失败时上传日志
-        if: failure()
+      - name: 上传验收与编译日志（无论成败）
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-logs
           path: |
+            /KataGo/VERIFY.txt
             /KataGo/configure.log
             /KataGo/make.log
+          if-no-files-found: warn
