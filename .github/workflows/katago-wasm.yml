@@ -32,54 +32,121 @@ jobs:
           sed -i 's/ -mfpmath=sse//g' /KataGo/cpp/CMakeLists.txt
           sed -i 's/target_link_libraries(katago "atomic")/# emcc: no libatomic/' /KataGo/cpp/CMakeLists.txt
 
-      # ===== 换编译方式：去掉 -pthread，产出非 shared-memory 胶水 =====
-      # 同时在源码层打最小单线程补丁：把 AsyncBot 的异步搜索改成主线程同步跑。
-      # 已知风险：KataGo 的 NNEval 服务线程也依赖 std::thread，去掉后
-      # 引擎初始化可能 abort。所以下面第 4 步做云端真实验收，不过就不打包。
       - name: 单线程补丁
         run: |
           set -e
           python3 - <<'PY'
-          import pathlib,re
+          import pathlib, re
+
+          # 1) 上一版注释掉 #define MULTITHREADING，导致自定义假 std::mutex 与 libc++ 真
+          #    std::mutex 二义性冲突。本版保留真实线程类型，改为在「调用点」去掉线程。
           p = pathlib.Path('/KataGo/cpp/core/multithread.h')
           s = p.read_text()
-          s = s.replace('#define MULTITHREADING', '// #define MULTITHREADING  // 单线程 WASM')
-          # 空壳 std::thread 需要能接受 (func,args...) 但不启动线程
-          s = s.replace('''class thread
-          { public:
-            inline thread() {};
-            inline void join() {};
-          };''','''class thread
-          { public:
-            inline thread() {};
-            template<class F, class... A> inline thread(F f, A... a) { (void)f; }
-            inline void join() {};
-            inline void detach() {};
-            static unsigned int hardware_concurrency() { return 1; }
-          };''')
-          p.write_text(s)
+          assert '#define MULTITHREADING' in s
+          print('multithread.h: keep real std types, fix ambiguous')
 
-          # AsyncBot::genMoveAsync 改为同步执行搜索并回调，不依赖搜索线程
+          # 2) AsyncBot 不创建搜索线程；genMoveAsync 主线程同步跑搜索
           p = pathlib.Path('/KataGo/cpp/search/asyncbot.cpp')
           s = p.read_text()
+          n0 = s.count('searchThread = std::thread(searchThreadLoop,this,l);')
+          s = s.replace('searchThread = std::thread(searchThreadLoop,this,l);',
+                        '// single-thread WASM: no search thread')
           pat = r'void AsyncBot::genMoveAsync\(Player movePla, int searchId, const TimeControls& tc, double sf, const std::function<void\(Loc,int,Search\*\)>& onMove, const std::function<void\(\)>& onSearchBegun\) \{.*?\n\}'
           repl = '''void AsyncBot::genMoveAsync(Player movePla, int searchId, const TimeControls& tc, double sf, const std::function<void(Loc,int,Search*)>& onMove, const std::function<void()>& onSearchBegun) {
-            (void)searchId; (void)sf;
+            (void)searchId; (void)sf; (void)tc;
             if(onSearchBegun) onSearchBegun();
             Loc loc = search->runWholeSearchAndGetMove(movePla);
             if(onMove) onMove(loc, queuedSearchId, search);
             isRunning = false;
             userWaitingForStop.notify_all();
           }'''
-          s2,n = re.subn(pat, repl, s, count=1, flags=re.S)
-          print('genMoveAsync patch:', n)
-          p.write_text(s2)
-          PY
-          echo "=== 补丁校验 ==="
-          grep -n "MULTITHREADING\|template<class F" /KataGo/cpp/core/multithread.h | head
-          grep -n "runWholeSearchAndGetMove(movePla)" /KataGo/cpp/search/asyncbot.cpp | head
+          s, n1 = re.subn(pat, repl, s, count=1, flags=re.S)
+          print('asyncbot.cpp: remove threads', n0, 'sync patch', n1)
+          assert n0 >= 2 and n1 == 1
+          p.write_text(s)
 
-      - name: 编译 WASM + JS 胶水（无 pthread / 非 shared memory）
+          # 3) NNEvaluator 不创建 server 线程，改同步单次推理
+          p = pathlib.Path('/KataGo/cpp/neuralnet/nneval.h')
+          s = p.read_text()
+          anchor = '  void spawnServerThreads();'
+          assert anchor in s
+          s = s.replace(anchor, anchor + '\n  void serveSingle(NNResultBuf& resultBuf);', 1)
+          p.write_text(s)
+          print('nneval.h: declare serveSingle')
+
+          p = pathlib.Path('/KataGo/cpp/neuralnet/nneval.cpp')
+          s = p.read_text()
+          pat = r'void NNEvaluator::spawnServerThreads\(\) \{.*?\n\}'
+          repl = '''void NNEvaluator::spawnServerThreads() {
+            // single-thread WASM: no server threads, serveSingle does the work
+            lock_guard<std::mutex> lock(bufferMutex);
+            if(serverThreadsIsUsingFP16.size() < 1) serverThreadsIsUsingFP16.resize(1,0);
+          }'''
+          s, n2 = re.subn(pat, repl, s, count=1, flags=re.S)
+          print('nneval.cpp: spawnServerThreads no-op', n2)
+          assert n2 == 1
+
+          old = '''  unique_lock<std::mutex> lock(bufferMutex);
+            numOngoingEvals += 1;
+            lock.unlock();
+
+            bool suc = queryQueue.forcePush(&buf);
+            testAssert(suc);
+
+            unique_lock<std::mutex> resultLock(buf.resultMutex);
+            while(!buf.hasResult)
+              buf.clientWaitingForResult.wait(resultLock);
+            resultLock.unlock();
+          '''
+          n3 = s.count(old)
+          s = s.replace(old, '  // single-thread WASM: synchronous eval\n  serveSingle(buf);\n', 1)
+          print('nneval.cpp: evaluate synchronous', n3)
+          assert n3 == 1
+
+          s += '''
+          // ===== single-thread WASM: one reused ComputeHandle, synchronous forward =====
+          static ComputeHandle* g_wasmSyncHandle = NULL;
+          static NNServerBuf* g_wasmSyncBuf = NULL;
+
+          void NNEvaluator::serveSingle(NNResultBuf& resultBuf) {
+            if(g_wasmSyncHandle == NULL) {
+              int gpuIdx = gpuIdxByServerThread.empty() ? 0 : gpuIdxByServerThread[0];
+              g_wasmSyncHandle = NeuralNet::createComputeHandle(
+                computeContext, loadedModel, logger, maxBatchSize,
+                requireExactNNLen, inputsUseNHWC, gpuIdx, 0
+              );
+              g_wasmSyncBuf = new NNServerBuf(*this, loadedModel);
+            }
+            if(resultBuf.symmetry == NNInputs::SYMMETRY_NOTSPECIFIED) {
+              int def = currentDefaultSymmetry.load(std::memory_order_acquire);
+              testAssert(def >= 0 && def <= SymmetryHelpers::NUM_SYMMETRIES-1);
+              resultBuf.symmetry = def;
+            }
+            NNOutput* out = new NNOutput();
+            out->nnXLen = nnXLen;
+            out->nnYLen = nnYLen;
+            out->whiteOwnerMap = resultBuf.includeOwnerMap ? new float[nnXLen*nnYLen] : NULL;
+            std::vector<NNOutput*> outputBuf(1, out);
+            NNResultBuf* rows[1];
+            rows[0] = &resultBuf;
+            NeuralNet::getOutput(g_wasmSyncHandle, g_wasmSyncBuf->inputBuffers, 1, rows, outputBuf);
+            {
+              unique_lock<std::mutex> resultLock(resultBuf.resultMutex);
+              resultBuf.result = std::shared_ptr<NNOutput>(out);
+              resultBuf.hasResult = true;
+              resultBuf.clientWaitingForResult.notify_all();
+            }
+            m_numRowsProcessed.fetch_add(1, std::memory_order_relaxed);
+            m_numBatchesProcessed.fetch_add(1, std::memory_order_relaxed);
+          }
+          '''
+          p.write_text(s)
+          print('nneval.cpp: serveSingle appended')
+          PY
+          echo "=== patch check ==="
+          grep -c "no search thread" /KataGo/cpp/search/asyncbot.cpp
+          grep -c "serveSingle" /KataGo/cpp/neuralnet/nneval.cpp
+      - name: 编译 WASM + JS 胶水（无 pthread / SINGLE_FILE）
         run: |
           set -e
           echo 'int main(){return 0;}' > /tmp/probe.c
@@ -94,13 +161,10 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain -s SINGLE_FILE=1" \
             2>&1 | tee /KataGo/configure.log
           emmake make -j4 katago 2>&1 | tee /KataGo/make.log
-          echo "=== 产物 ==="
-          ls -lh
-          test -f katago.js || { echo "✗ 没有 katago.js"; exit 1; }
-          echo "=== 胶水里是否仍引用 SharedArrayBuffer ==="
-          grep -c "SharedArrayBuffer" katago.js || true
+          echo "=== output ==="; ls -lh
+          test -f katago.js || { echo "no katago.js"; exit 1; }
+          echo "SharedArrayBuffer in glue: $(grep -c 'SharedArrayBuffer' katago.js || true)"
 
-      # ===== 云端真实验收：node 跑 GTP，必须答 version 且答出 genmove 坐标 =====
       - name: 验收 GTP 是否真能下棋
         id: verify
         run: |
@@ -119,30 +183,27 @@ jobs:
           ponderingEnabled = false
           resignThreshold = -999
           EOF
-          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / 无 pthread / SINGLE_FILE" > /KataGo/VERIFY.txt
-          echo "胶水 SharedArrayBuffer 出现次数: $(grep -c 'SharedArrayBuffer' katago.js || true)" >> /KataGo/VERIFY.txt
+          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / no-pthread / SINGLE_FILE" > /KataGo/VERIFY.txt
           echo '--- protocol_version ---' >> /KataGo/VERIFY.txt
-          printf 'protocol_version\nquit\n' | timeout 120 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg >> /KataGo/VERIFY.txt 2>&1 || echo "(protocol_version 退出码 $?)" >> /KataGo/VERIFY.txt
+          printf 'protocol_version\nquit\n' | timeout 120 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg >> /KataGo/VERIFY.txt 2>&1 || echo "(exit $?)" >> /KataGo/VERIFY.txt
           echo '--- genmove B ---' >> /KataGo/VERIFY.txt
-          printf 'boardsize 19\nclear_board\ngenmove B\nquit\n' | timeout 280 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg >> /KataGo/VERIFY.txt 2>&1 || echo "(genmove 退出码 $?)" >> /KataGo/VERIFY.txt
+          printf 'boardsize 19\nclear_board\ngenmove B\nquit\n' | timeout 280 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg >> /KataGo/VERIFY.txt 2>&1 || echo "(exit $?)" >> /KataGo/VERIFY.txt
           echo "=== VERIFY.txt ==="; cat /KataGo/VERIFY.txt
           cp /KataGo/VERIFY.txt $OUT/VERIFY.txt
-          # 判定：必须出现 "= 2" 协议应答，且 genmove 给出坐标
           if grep -q '= 2' /KataGo/VERIFY.txt && grep -qE '^= [A-T][0-9]+' /KataGo/VERIFY.txt; then
             echo "PASS=1" >> $GITHUB_OUTPUT
-            echo "✓ 验收通过：引擎在无线程 WASM 下真能落子"
+            echo "verified: engine can play"
           else
             echo "PASS=0" >> $GITHUB_OUTPUT
-            echo "✗ 验收未通过（大概率 NNEval 服务线程缺失导致初始化终止），不打包假产物"
+            echo "verify failed, no fake bundle"
           fi
 
-      - name: 打包同目录文件（仅验收通过）
+      - name: 打包（仅验收通过）
         if: steps.verify.outputs.PASS == '1'
         run: |
           set -e
           cd /bundle
-          echo "构建时间: $(date -u)" > MANIFEST.txt
-          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / 无 pthread / SINGLE_FILE" >> MANIFEST.txt
+          echo "build: $(date -u)" > MANIFEST.txt
           ls -lh >> MANIFEST.txt
           zip -r /katago-wasm-bundle.zip .
 
@@ -154,7 +215,7 @@ jobs:
           path: /katago-wasm-bundle.zip
           if-no-files-found: error
 
-      - name: 上传验收与编译日志（无论成败）
+      - name: 上传日志（无论成败）
         if: always()
         uses: actions/upload-artifact@v4
         with:
