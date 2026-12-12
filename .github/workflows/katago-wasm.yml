@@ -31,6 +31,13 @@ jobs:
           cp -r /usr/include/eigen3/unsupported /KataGo/cpp/ 2>/dev/null || true
           sed -i 's/ -mfpmath=sse//g' /KataGo/cpp/CMakeLists.txt
           sed -i 's/target_link_libraries(katago "atomic")/# emcc: no libatomic/' /KataGo/cpp/CMakeLists.txt
+          # 根因：CMakeLists 2005-2006 行自己 find_package(Threads) 并把
+          # Threads::Threads 链进来，Emscripten 下展开成 -pthread，
+          # 又把 USE_PTHREADS 隐式打开了。必须从这里拔掉。
+          sed -i 's/^  find_package (Threads REQUIRED)/  # single-thread WASM: no Threads package/' /KataGo/cpp/CMakeLists.txt
+          sed -i 's/^  target_link_libraries(katago Threads::Threads)/  # single-thread WASM: no -pthread/' /KataGo/cpp/CMakeLists.txt
+          echo "=== 残留 pthread 引用 ==="
+          grep -n "^  find_package (Threads\|^  target_link_libraries(katago Threads" /KataGo/cpp/CMakeLists.txt || echo "OK: 无残留 Threads 链接"
 
       - name: 单线程补丁
         run: |
@@ -158,12 +165,22 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXECUTABLE_SUFFIX=".js" \
             -DCMAKE_CXX_FLAGS="-O2 -DBYTE_ORDER=1234 -DLITTLE_ENDIAN=1234 -DBIG_ENDIAN=4321 -I/KataGo/cpp" \
-            -DCMAKE_EXE_LINKER_FLAGS="-s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain -s SINGLE_FILE=1" \
+            -DCMAKE_EXE_LINKER_FLAGS="-s USE_PTHREADS=0 -s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain -s SINGLE_FILE=1" \
             2>&1 | tee /KataGo/configure.log
           emmake make -j4 katago 2>&1 | tee /KataGo/make.log
           echo "=== output ==="; ls -lh
           test -f katago.js || { echo "no katago.js"; exit 1; }
-          echo "SharedArrayBuffer in glue: $(grep -c 'SharedArrayBuffer' katago.js || true)"
+          echo "=== glue pthread/SAB gate ==="
+          SABN=$(grep -o 'SharedArrayBuffer' katago.js | wc -l)
+          SABNEW=$(grep -o 'new SharedArrayBuffer' katago.js | wc -l)
+          SHARED=$(grep -o 'shared[:=]!0\|shared[:=]true\|"shared":true' katago.js | wc -l)
+          PTHN=$(grep -o 'PThread' katago.js | wc -l)
+          echo "SAB refs: $SABN | new SharedArrayBuffer: $SABNEW | shared-memory markers: $SHARED | PThread refs: $PTHN" | tee /KataGo/GLUECHECK.txt
+          if [ "$SHARED" -gt 0 ] || [ "$SABNEW" -gt 0 ]; then
+            echo "WARN: glue still contains shared-memory markers" | tee -a /KataGo/GLUECHECK.txt
+          else
+            echo "OK: no shared-memory markers" | tee -a /KataGo/GLUECHECK.txt
+          fi
 
       - name: 验收 GTP 是否真能下棋
         id: verify
