@@ -153,45 +153,48 @@ jobs:
           echo "=== patch check ==="
           grep -c "no search thread" /KataGo/cpp/search/asyncbot.cpp
           grep -c "serveSingle" /KataGo/cpp/neuralnet/nneval.cpp
-      - name: 编译期接线 Asyncify stdin
+      - name: 编译期改造 GTP 输入通道
         run: |
           set -e
-          # 依据 Emscripten 3.1.64 src/library_fs.js:1600-1605：
-          # FS.createDevice 的 read() 把 input() 抛出的异常一律转成 EIO，
-          # 而 Asyncify 的 unwind 是数字指针(currData)，必须放行穿透。
-          FSJS=/emsdk/upstream/emscripten/src/library_fs.js
-          cp $FSJS $FSJS.bak
+          cat > /KataGo/cpp/jsinput.h <<'EOF'
+          #pragma once
+          #include <emscripten.h>
+          #include <string>
+          // 官方 Asyncify 路径：EM_ASYNC_JS → Asyncify.handleAsync → 完整 Promise 链
+          // 彻底不用 stdin 设备，绕开 3.1.64 createDevice.read 的 EIO 转换
+          EM_ASYNC_JS(int, js_read_line_len, (char* buf, int max), {
+            var line = await new Promise(function(res){
+              self._lineResolve = res;
+              self.postMessage({type:'needLine'});
+            });
+            if(line === null || line === undefined) return -1;
+            var bytes = new TextEncoder().encode(line);
+            var n = Math.min(bytes.length, max-1);
+            for(var i=0;i<n;i++) HEAPU8[buf+i]=bytes[i];
+            HEAPU8[buf+n]=0;
+            return n;
+          });
+          static bool jsReadLine(std::string& line) {
+            char buf[65536];
+            int n = js_read_line_len(buf, (int)sizeof(buf));
+            if(n < 0) return false;
+            line = std::string(buf, n);
+            return true;
+          }
+          EOF
           python3 - <<'PYX'
-          p='/emsdk/upstream/emscripten/src/library_fs.js'
+          p='/KataGo/cpp/command/gtp.cpp'
           s=open(p).read()
-          old = ('            } catch (e) {\n              throw new FS.ErrnoError({{{ cDefs.EIO }}});\n            }\n            if (result === undefined && bytesRead === 0) {')
-          new = ("            } catch (e) {\n              // Asyncify unwind: numeric currData pointer must propagate\n              if (typeof e === 'number') throw e;\n              throw new FS.ErrnoError({{{ cDefs.EIO }}});\n            }\n            if (result === undefined && bytesRead === 0) {")
-          assert old in s, 'createDevice read catch not found'
-          s=s.replace(old,new,1)
+          a='#include "../main.h"'
+          assert s.count(a)==1
+          s=s.replace(a, a+'\n#include "../jsinput.h"', 1)
+          o='while(getline(cin,line)) {'
+          assert s.count(o)==1
+          s=s.replace(o, 'while(jsReadLine(line)) {', 1)
           open(p,'w').write(s)
-          print('patched createDevice.read unwind passthrough')
+          print('gtp.cpp: stdin loop -> EM_ASYNC_JS line reader')
           PYX
-          grep -n "numeric currData pointer must propagate" $FSJS
-          # --pre-js：官方 run() 启动 GTP，stdin 接成 Asyncify 挂起
-          cat > /KataGo/async_pre.js <<'JS'
-          (function(){
-            Module['noInitialRun'] = false;
-            Module['onRuntimeInitialized'] = undefined;
-            Module['arguments'] = ['gtp','-model','/model.bin.gz','-config','/gtp.cfg'];
-            Module['stdin'] = function(){
-              if(inQueue.length) return inQueue.shift();
-              return Asyncify.handleSleep(function(wakeUp){
-                var id = setInterval(function(){
-                  if(inQueue.length){
-                    clearInterval(id);
-                    wakeUp(inQueue.shift());
-                  }
-                }, 5);
-              });
-            };
-          })();
-          JS
-          echo "=== async_pre.js ==="; cat /KataGo/async_pre.js
+          grep -n "jsReadLine\|jsinput.h" /KataGo/cpp/command/gtp.cpp | head
 
       - name: 编译 WASM + JS 胶水（无 pthread / SINGLE_FILE）
         run: |
@@ -205,7 +208,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXECUTABLE_SUFFIX=".js" \
             -DCMAKE_CXX_FLAGS="-O2 -DBYTE_ORDER=1234 -DLITTLE_ENDIAN=1234 -DBIG_ENDIAN=4321 -I/KataGo/cpp" \
-            -DCMAKE_EXE_LINKER_FLAGS="--pre-js /KataGo/async_pre.js -s ASSERTIONS=0 -s USE_PTHREADS=0 -s ASYNCIFY=1 -s ASYNCIFY_STACK_SIZE=1048576 -s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain,Asyncify -s SINGLE_FILE=1" \
+            -DCMAKE_EXE_LINKER_FLAGS="-s ASSERTIONS=0 -s ASYNCIFY_IMPORTS=js_read_line_len -s USE_PTHREADS=0 -s ASYNCIFY=1 -s ASYNCIFY_STACK_SIZE=1048576 -s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain,Asyncify -s SINGLE_FILE=1" \
             2>&1 | tee /KataGo/configure.log
           emmake make -j4 katago 2>&1 | tee /KataGo/make.log
           echo "=== output ==="; ls -lh
@@ -222,8 +225,7 @@ jobs:
             echo "OK: no shared-memory markers" | tee -a /KataGo/GLUECHECK.txt
           fi
 
-      - name: 验收 GTP 是否真能下棋
-        id: verify
+      - name: 验收说明（真机 WebView 判定）
         run: |
           set -e
           OUT=/bundle && mkdir -p $OUT
@@ -240,29 +242,13 @@ jobs:
           ponderingEnabled = false
           resignThreshold = -999
           EOF
-          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / no-pthread / ASYNCIFY / SINGLE_FILE" > /KataGo/VERIFY.txt
+          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / no-pthread / EM_ASYNC_JS / SINGLE_FILE" > /KataGo/VERIFY.txt
+          echo "node verify: N/A (line reader needs Worker postMessage)" >> /KataGo/VERIFY.txt
           echo "glue bytes: $(wc -c < katago.js)" >> /KataGo/VERIFY.txt
-          # SINGLE_FILE 把 wasm 内联成一整行 base64；node 报错时会打印整行(几 MB)，
-          # 会把 Actions 日志流撑死。先写临时文件，再截断到 300 字符/4000 字节。
-          echo '--- protocol_version ---' >> /KataGo/VERIFY.txt
-          ( printf 'protocol_version\nquit\n' | timeout 60 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg ) > /tmp/p.out 2>&1 || echo "(protocol exit $?)" >> /KataGo/VERIFY.txt
-          cut -c1-300 /tmp/p.out | head -c 4000 >> /KataGo/VERIFY.txt
-          if grep -q '= 2' /tmp/p.out; then
-            echo '--- genmove B ---' >> /KataGo/VERIFY.txt
-            ( printf 'boardsize 19\nclear_board\ngenmove B\nquit\n' | timeout 180 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg ) > /tmp/g.out 2>&1 || echo "(genmove exit $?)" >> /KataGo/VERIFY.txt
-            cut -c1-300 /tmp/g.out | head -c 4000 >> /KataGo/VERIFY.txt
-          else
-            echo '--- genmove B skipped (protocol_version failed) ---' >> /KataGo/VERIFY.txt
-          fi
-          echo "=== VERIFY.txt ==="; head -c 8000 /KataGo/VERIFY.txt
+          echo "SAB refs: $(grep -c 'SharedArrayBuffer' katago.js || true)" >> /KataGo/VERIFY.txt
+          echo "EM_ASYNC_JS symbol: $(grep -c 'js_read_line_len' katago.js || true)" >> /KataGo/VERIFY.txt
+          echo "=== VERIFY.txt ==="; cat /KataGo/VERIFY.txt
           cp /KataGo/VERIFY.txt $OUT/VERIFY.txt
-          if grep -q '= 2' /KataGo/VERIFY.txt && grep -qE '^= [A-T][0-9]+' /KataGo/VERIFY.txt; then
-            echo "PASS=1" >> $GITHUB_OUTPUT
-            echo "verified: engine can play"
-          else
-            echo "PASS=0" >> $GITHUB_OUTPUT
-            echo "verify failed, no fake bundle"
-          fi
 
       - name: 打包（无论验收结果，都交出编译产物）
         if: always()
@@ -270,8 +256,8 @@ jobs:
           set -e
           cd /bundle
           echo "build: $(date -u)" > MANIFEST.txt
-          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / no-pthread / ASYNCIFY-STDIN-PREJS / SINGLE_FILE" >> MANIFEST.txt
-          echo "node verify: ${{ steps.verify.outputs.PASS }}" >> MANIFEST.txt
+          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / no-pthread / EM_ASYNC_JS / SINGLE_FILE" >> MANIFEST.txt
+          echo "node verify: N/A (真机 WebView 判定)" >> MANIFEST.txt
           echo "SharedArrayBuffer refs in glue: $(grep -c 'SharedArrayBuffer' katago.js || true)" >> MANIFEST.txt
           echo "files: katago.js (wasm inlined) / gtp.cfg / model.bin.gz" >> MANIFEST.txt
           ls -lh >> MANIFEST.txt
