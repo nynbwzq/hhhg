@@ -34,9 +34,13 @@ jobs:
       - name: 编译 WASM + JS 胶水
         run: |
           set -e
+          echo 'int main(){return 0;}' > /tmp/probe.c
+          emcc -s USE_ZLIB=1 /tmp/probe.c -o /tmp/probe.js > /tmp/zlibport.log 2>&1 || true
+          ls /emsdk/upstream/emscripten/cache/sysroot/include/zlib.h 2>/dev/null || true
           mkdir -p /KataGo/em_build && cd /KataGo/em_build
           emcmake cmake ../cpp \
             -DUSE_BACKEND=EIGEN -DBUILD_MCTS=1 -DNO_GIT_REVISION=1 -DUSE_AVX2=0 \
+            -DEIGEN3_INCLUDE_DIRS=/KataGo/cpp \
             -DCMAKE_EXECUTABLE_SUFFIX=".js" \
             -DCMAKE_CXX_FLAGS="-O2 -s USE_PTHREADS=1 -I/KataGo/cpp" \
             -DCMAKE_EXE_LINKER_FLAGS="-s USE_PTHREADS=1 -s PTHREAD_POOL_SIZE=2 -s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain" \
