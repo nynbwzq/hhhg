@@ -1,0 +1,89 @@
+name: Build KataGo WASM
+
+on:
+  workflow_dispatch:
+    inputs:
+      visits:
+        description: 'gtp.cfg 里的 maxVisits'
+        required: false
+        default: '500'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    container:
+      image: emscripten/emsdk:3.1.64
+    steps:
+      - name: 环境
+        run: |
+          set -e
+          apt-get update -qq
+          apt-get install -y -qq cmake git wget unzip libeigen3-dev zlib1g-dev
+          emcc --version | head -1
+          cmake --version | head -1
+
+      - name: 取 KataGo v1.18.2 源码
+        run: |
+          set -e
+          git clone --depth 1 --branch v1.18.2 \
+            https://github.com/lightvector/KataGo.git /KataGo
+          cp -r /usr/include/eigen3/Eigen /KataGo/cpp/
+          cp -r /usr/include/eigen3/unsupported /KataGo/cpp/ 2>/dev/null || true
+
+      - name: 编译 WASM + JS 胶水
+        run: |
+          set -e
+          mkdir -p /KataGo/em_build && cd /KataGo/em_build
+          emcmake cmake ../cpp \
+            -DUSE_BACKEND=EIGEN -DBUILD_MCTS=1 -DNO_GIT_REVISION=1 -DUSE_AVX2=0 \
+            -DCMAKE_EXECUTABLE_SUFFIX=".js" \
+            -DCMAKE_CXX_FLAGS="-O2 -s USE_PTHREADS=1 -I/KataGo/cpp" \
+            -DCMAKE_EXE_LINKER_FLAGS="-s USE_PTHREADS=1 -s PTHREAD_POOL_SIZE=2 -s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain" \
+            2>&1 | tee /KataGo/configure.log
+          emmake make -j4 katago 2>&1 | tee /KataGo/make.log
+          echo "=== 产物 ==="
+          ls -lh
+          test -f katago.js   || { echo "✗ 没有 katago.js";   exit 1; }
+          test -f katago.wasm || { echo "✗ 没有 katago.wasm"; exit 1; }
+
+      - name: 打包同目录文件
+        run: |
+          set -e
+          OUT=/bundle && mkdir -p $OUT
+          cd /KataGo/em_build
+          cp katago.js katago.wasm $OUT/
+          [ -f katago.worker.js ] && cp katago.worker.js $OUT/ || true
+          [ -f katago.data ] && cp katago.data $OUT/ || true
+          wget -q -O $OUT/model.bin.gz \
+            https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz
+          cat > $OUT/gtp.cfg <<EOF
+          numSearchThreads = 2
+          numNNServerThreadsPerModel = 1
+          nnMaxBatchSize = 1
+          nnCacheSizePowerOfTwo = 18
+          maxVisits = ${{ github.event.inputs.visits || '500' }}
+          ponderingEnabled = false
+          resignThreshold = -999
+          EOF
+          echo "构建时间: $(date -u)" > $OUT/MANIFEST.txt
+          echo "emsdk: 3.1.64 / KataGo: v1.18.2 / EIGEN" >> $OUT/MANIFEST.txt
+          ls -lh $OUT >> $OUT/MANIFEST.txt
+          cd $OUT && zip -r /katago-wasm-bundle.zip .
+          ls -lh /katago-wasm-bundle.zip
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: katago-wasm-bundle
+          path: /katago-wasm-bundle.zip
+          if-no-files-found: error
+
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            /KataGo/configure.log
+            /KataGo/make.log
