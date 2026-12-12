@@ -184,11 +184,20 @@ jobs:
           resignThreshold = -999
           EOF
           echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / no-pthread / SINGLE_FILE" > /KataGo/VERIFY.txt
+          echo "glue bytes: $(wc -c < katago.js)" >> /KataGo/VERIFY.txt
+          # SINGLE_FILE 把 wasm 内联成一整行 base64；node 报错时会打印整行(几 MB)，
+          # 会把 Actions 日志流撑死。先写临时文件，再截断到 300 字符/4000 字节。
           echo '--- protocol_version ---' >> /KataGo/VERIFY.txt
-          printf 'protocol_version\nquit\n' | timeout 120 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg >> /KataGo/VERIFY.txt 2>&1 || echo "(exit $?)" >> /KataGo/VERIFY.txt
-          echo '--- genmove B ---' >> /KataGo/VERIFY.txt
-          printf 'boardsize 19\nclear_board\ngenmove B\nquit\n' | timeout 280 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg >> /KataGo/VERIFY.txt 2>&1 || echo "(exit $?)" >> /KataGo/VERIFY.txt
-          echo "=== VERIFY.txt ==="; cat /KataGo/VERIFY.txt
+          ( printf 'protocol_version\nquit\n' | timeout 60 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg ) > /tmp/p.out 2>&1 || echo "(protocol exit $?)" >> /KataGo/VERIFY.txt
+          cut -c1-300 /tmp/p.out | head -c 4000 >> /KataGo/VERIFY.txt
+          if grep -q '= 2' /tmp/p.out; then
+            echo '--- genmove B ---' >> /KataGo/VERIFY.txt
+            ( printf 'boardsize 19\nclear_board\ngenmove B\nquit\n' | timeout 180 node katago.js gtp -model /bundle/model.bin.gz -config /bundle/gtp.cfg ) > /tmp/g.out 2>&1 || echo "(genmove exit $?)" >> /KataGo/VERIFY.txt
+            cut -c1-300 /tmp/g.out | head -c 4000 >> /KataGo/VERIFY.txt
+          else
+            echo '--- genmove B skipped (protocol_version failed) ---' >> /KataGo/VERIFY.txt
+          fi
+          echo "=== VERIFY.txt ==="; head -c 8000 /KataGo/VERIFY.txt
           cp /KataGo/VERIFY.txt $OUT/VERIFY.txt
           if grep -q '= 2' /KataGo/VERIFY.txt && grep -qE '^= [A-T][0-9]+' /KataGo/VERIFY.txt; then
             echo "PASS=1" >> $GITHUB_OUTPUT
