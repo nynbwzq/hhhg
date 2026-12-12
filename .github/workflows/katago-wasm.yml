@@ -165,7 +165,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXECUTABLE_SUFFIX=".js" \
             -DCMAKE_CXX_FLAGS="-O2 -DBYTE_ORDER=1234 -DLITTLE_ENDIAN=1234 -DBIG_ENDIAN=4321 -I/KataGo/cpp" \
-            -DCMAKE_EXE_LINKER_FLAGS="-s USE_PTHREADS=0 -s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain -s SINGLE_FILE=1" \
+            -DCMAKE_EXE_LINKER_FLAGS="-s USE_PTHREADS=0 -s ASYNCIFY=1 -s ASYNCIFY_STACK_SIZE=1048576 -s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain,Asyncify -s SINGLE_FILE=1" \
             2>&1 | tee /KataGo/configure.log
           emmake make -j4 katago 2>&1 | tee /KataGo/make.log
           echo "=== output ==="; ls -lh
@@ -200,7 +200,7 @@ jobs:
           ponderingEnabled = false
           resignThreshold = -999
           EOF
-          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / no-pthread / SINGLE_FILE" > /KataGo/VERIFY.txt
+          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / no-pthread / ASYNCIFY / SINGLE_FILE" > /KataGo/VERIFY.txt
           echo "glue bytes: $(wc -c < katago.js)" >> /KataGo/VERIFY.txt
           # SINGLE_FILE 把 wasm 内联成一整行 base64；node 报错时会打印整行(几 MB)，
           # 会把 Actions 日志流撑死。先写临时文件，再截断到 300 字符/4000 字节。
@@ -230,7 +230,7 @@ jobs:
           set -e
           cd /bundle
           echo "build: $(date -u)" > MANIFEST.txt
-          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / no-pthread / SINGLE_FILE" >> MANIFEST.txt
+          echo "emsdk 3.1.64 / KataGo v1.18.2 / EIGEN / no-pthread / ASYNCIFY / SINGLE_FILE" >> MANIFEST.txt
           echo "node verify: ${{ steps.verify.outputs.PASS }}" >> MANIFEST.txt
           echo "SharedArrayBuffer refs in glue: $(grep -c 'SharedArrayBuffer' katago.js || true)" >> MANIFEST.txt
           echo "files: katago.js (wasm inlined) / gtp.cfg / model.bin.gz" >> MANIFEST.txt
