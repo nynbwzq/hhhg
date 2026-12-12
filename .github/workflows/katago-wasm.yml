@@ -30,7 +30,9 @@ jobs:
             https://github.com/lightvector/KataGo.git /KataGo
           cp -r /usr/include/eigen3/Eigen /KataGo/cpp/
           cp -r /usr/include/eigen3/unsupported /KataGo/cpp/ 2>/dev/null || true
+          # emcc 目标是 wasm32：x86 的 -mfpmath=sse 会报 unknown FP unit 'sse'
           sed -i 's/ -mfpmath=sse//g' /KataGo/cpp/CMakeLists.txt
+          # emscripten 不需要 libatomic，去掉以免链接找 -latomic
           sed -i 's/target_link_libraries(katago "atomic")/# emcc: no libatomic/' /KataGo/cpp/CMakeLists.txt
           echo "剩余 sse 标志:"; grep -n 'mfpmath' /KataGo/cpp/CMakeLists.txt || true
 
@@ -46,7 +48,7 @@ jobs:
             -DEIGEN3_INCLUDE_DIRS=/KataGo/cpp \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXECUTABLE_SUFFIX=".js" \
-            -DCMAKE_CXX_FLAGS="-O2 -pthread -I/KataGo/cpp" \
+            -DCMAKE_CXX_FLAGS="-O2 -pthread -DBYTE_ORDER=1234 -DLITTLE_ENDIAN=1234 -DBIG_ENDIAN=4321 -I/KataGo/cpp" \
             -DCMAKE_EXE_LINKER_FLAGS="-pthread -s PTHREAD_POOL_SIZE=2 -s ALLOW_MEMORY_GROWTH=1 -s WASM_MEM_MAX=1999MB -s FORCE_FILESYSTEM=1 -s USE_ZLIB=1 -s EXPORTED_RUNTIME_METHODS=FS,callMain" \
             2>&1 | tee /KataGo/configure.log
           emmake make -j4 katago 2>&1 | tee /KataGo/make.log
